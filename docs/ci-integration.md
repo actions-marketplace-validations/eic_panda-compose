@@ -9,7 +9,7 @@ The simplest way to integrate PanDA in your CI is with the reusable composite ac
 
 ```yaml
 - name: Setup PanDA
-  uses: eic/panda-compose@main
+  uses: PanDAWMS/panda-compose@main
 ```
 
 This single step starts the full stack and waits for it to be healthy. See
@@ -23,8 +23,8 @@ stack on every push and pull request:
 
 1. Start the stack with `docker compose up -d`
 2. Wait for `panda-server` to become healthy (up to 5 min)
-3. Wait for `panda-jedi` to become healthy (up to 2 min)
-4. Submit a job with `/bin/echo`
+3. **JEDI runs inside `panda-server` as background processes — no separate healthcheck needed**
+4. Submit a job in a `python:3.12-alpine` container (exercises per-job `--container` selection)
 5. Poll until the job reaches `finished` (up to 10 min)
 6. Tear down with `docker compose down -v`
 
@@ -48,7 +48,7 @@ jobs:
       - name: Checkout panda-compose
         uses: actions/checkout@v4
         with:
-          repository: eic/panda-compose
+          repository: PanDAWMS/panda-compose
           path: panda-compose
 
       - name: Start PanDA stack
@@ -60,18 +60,6 @@ jobs:
       - name: Wait for PanDA server
         working-directory: panda-compose
         run: ./scripts/healthcheck.sh 300
-
-      - name: Wait for JEDI
-        run: |
-          echo "Waiting for JEDI (up to 120s)..."
-          DEADLINE=$((SECONDS + 120))
-          while [[ $SECONDS -lt $DEADLINE ]]; do
-            STATUS=$(docker inspect --format='{{.State.Health.Status}}' \
-              panda-compose-panda-jedi-1 2>/dev/null || echo unknown)
-            [[ "$STATUS" == "healthy" ]] && echo "JEDI healthy" && break
-            sleep 10
-          done
-          [[ "$STATUS" == "healthy" ]] || { echo "JEDI not healthy"; exit 1; }
 
       # ── Your integration tests go here ─────────────────────────────
       - name: Run your tool against PanDA
@@ -103,7 +91,7 @@ Pin to a release tag or commit SHA for reproducibility:
       - name: Checkout panda-compose
         uses: actions/checkout@v4
         with:
-          repository: eic/panda-compose
+          repository: PanDAWMS/panda-compose
           ref: v1.0.0          # or a commit SHA
           path: panda-compose
 ```
@@ -123,10 +111,11 @@ Override defaults by writing a custom `.env` before `docker compose up -d`:
           docker compose up -d
 ```
 
-### Submitting a custom transformation
+### Submitting a custom script
 
-Any binary available **inside the harvester container** can be used as a transformation.
-The default image (`ghcr.io/hsf/harvester:latest`) provides standard Linux utilities.
+Use `--script` to run a host-side shell script inside the worker container.
+The script content is read from the host filesystem and passed inline to `sh -c`;
+no volume mount or `docker cp` is needed.
 
 ```yaml
       - name: Submit with custom script
@@ -135,31 +124,25 @@ The default image (`ghcr.io/hsf/harvester:latest`) provides standard Linux utili
           PANDA_URL_SSL: http://localhost:25080/server/panda
           X509_USER_PROXY: /dev/null
         run: |
-          # Copy a script into the running harvester container
-          docker cp my_test_script.sh panda-compose-harvester-1:/tmp/test.sh
-          docker exec panda-compose-harvester-1 chmod +x /tmp/test.sh
-
           JOB_ID=$(python3 panda-compose/scripts/pandajob-submit \
             --site PANDA_COMPOSE_LOCAL \
-            --transformation /tmp/test.sh \
+            --script my_test_script.sh \
+            --container python:3.12-alpine \
             --name my-custom-job)
           echo "Submitted job $JOB_ID"
 ```
 
-> **Why `--transformation` instead of `--script`?**
-> The `--script` option points to a path on the **host** filesystem.
-> The harvester worker runs **inside the harvester container**, where the host path
-> does not exist. Use `--transformation` with a container-side path, or copy your
-> script into the container with `docker cp` first.
+The `--container IMAGE` flag selects the Docker image the script runs in
+(default: `alpine:latest`).  Any image that provides `sh` works; the script
+content is passed as `sh -c '<content>'`.
 
 ## Timing guidance
 
 | Workflow timeout | Recommended value |
 |---|---|
 | Stack startup (healthcheck) | 5 min |
-| JEDI startup | 2 min |
 | Job completion poll | 10 min |
-| **Total `timeout-minutes`** | **≥ 25** |
+| **Total `timeout-minutes`** | **≥ 15** |
 
 The dominant latency is the adder daemon loop (~6 min) that moves jobs from
 `transferring` to `finished`. Allow at least 10 minutes for the poll.
@@ -178,12 +161,12 @@ are required.
 ## Debugging CI failures
 
 **Job stuck at `defined`:**
-JEDI was not healthy before the job was submitted. Add a JEDI health wait step
-(see pattern above) and ensure `timeout-minutes` is large enough.
+JEDI was not ready before the job was submitted. Ensure the `panda-server` healthcheck passes
+(which includes JEDI process startup) and `timeout-minutes` is large enough.
 
 **Job reached `failed` (exit code 127):**
-The transformation binary does not exist inside the harvester container.
-Use `/bin/echo`, `/bin/true`, or copy your script in with `docker cp`.
+The transformation binary does not exist inside the worker container image.
+Use `/bin/echo`, `/bin/true`, or switch to `--script` with an appropriate `--container IMAGE`.
 
 **`docker inspect` returns `not_found`:**
 The container name `panda-compose-panda-jedi-1` depends on the Compose project name,
