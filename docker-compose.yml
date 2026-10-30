@@ -1,7 +1,7 @@
 # PanDA Compose — self-contained PanDA stack for development and CI
 #
 # Component dependency order:
-#   postgres + activemq + mariadb  →  panda-server + panda-jedi  →  harvester
+#   postgres + activemq  →  panda-server + panda-jedi  →  harvester
 #
 # Usage:
 #   cp .env.example .env    # fill in secrets
@@ -19,6 +19,19 @@ services:
   postgres:
     image: ghcr.io/pandawms/panda-database:latest
     restart: unless-stopped
+    # Preserve the image CMD (custom config_file/hba_file) and add cron.host so
+    # pg_cron's background worker connects over loopback TCP (127.0.0.1). pg_cron
+    # defaults to a connection path that misses pg_hba's local/localhost trust
+    # rules and hits the md5/reject rules, so every scheduled job fails with
+    # "connection failed". 127.0.0.1 matches "host all postgres localhost trust".
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - cron.host=127.0.0.1
     environment:
       # The init script (panda_db_init.sh) connects as 'postgres' superuser.
       # It creates the 'panda' role using PANDA_DB_PASSWORD.
@@ -29,9 +42,9 @@ services:
     volumes:
       - panda-db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d ${PANDA_DB_NAME:-panda_db}"]
-      interval: 20s
-      timeout: 60s
+      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d ${PANDA_DB_NAME:-panda_db} -q"]
+      interval: 10s
+      timeout: 5s
       retries: 15
       start_period: 60s
 
@@ -49,7 +62,6 @@ services:
       JAVA_TOOL_OPTIONS: "-XX:-UseContainerSupport"
     ports:
       - "61613:61613"   # STOMP (used by panda-server / harvester)
-      - "61616:61616"   # OpenWire
       - "8161:8161"     # Web console (admin)
     volumes:
       - activemq-data:/appdata/activemq
@@ -86,12 +98,27 @@ services:
           ln -sf /opt/panda/sandbox/panda_server-httpd.conf /opt/panda/etc/panda/panda_server-httpd.conf
         fi
         /opt/panda/bin/python /data/panda/process_template.py
+        # Also process the httpd config directly since it's not a .template file
+        /opt/panda/bin/python -c "import os, re; content=open('/opt/panda/sandbox/panda_server-httpd.conf').read(); [content.__setitem__('dummy', content.replace('$${'+k+'}',v)) or None for k,v in os.environ.items() if k.startswith('PANDA_SERVER_CONF_')]; open('/opt/panda/etc/panda/panda_server-httpd.conf','w').write(content)"
+        # Render the CRIC dumps for every configured queue (PANDA_QUEUES) before
+        # the configurator cron reads them, so extra local queues (E1_BNL, ...)
+        # get full site + DDM-endpoint definitions. Without this the configurator
+        # reports "SITE not found in CRIC" and JEDI jobs never leave 'defined'.
+        # Abort startup if rendering fails rather than run PanDA/JEDI with absent
+        # or stale CRIC files.
+        /opt/panda/bin/python /opt/panda/render-cric.py || exit 1
         # Remove stale lock files left by a previous container run (the writable
         # layer is reused across restarts so these files persist).
-        rm -f ${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.lock \
-              ${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.pid \
-              ${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.pid.lock
+        rm -f $${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.lock \
+              $${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.pid \
+              $${PANDA_LOCK_DIR:-/var/run/panda}/panda_daemon.pid.lock
         /data/panda/run-panda-services
+        # Run the panda-server crons (datasetManager, adder, ...). datasetManager
+        # is what activates JEDI-generated jobs (jobsdefined4 'defined' ->
+        # jobsactive4 'activated') once their input files are ready; without it
+        # jobs sit in 'defined' forever and the harvester never fetches them.
+        # (The script was already chmod'd above but never executed.)
+        /data/panda/run-panda-crons &
         # Start JEDI in background (same container, same pandaserver package)
         /data/panda/init-jedi
         /data/panda/run-jedi-crons &
@@ -102,6 +129,12 @@ services:
         condition: service_healthy
       activemq:
         condition: service_healthy
+      # JEDI runs inside this container and caches the work-queue / global-share
+      # map at startup. Wait for init to finish seeding those rows (plus
+      # pandadb_version and the atlas_panda views) first, otherwise JEDI caches an
+      # empty map and every task refine fails with "workqueue is undefined".
+      init:
+        condition: service_completed_successfully
     environment:
       # Database
       PANDA_DB_BACKEND: ${PANDA_DB_BACKEND:-postgres}
@@ -129,26 +162,55 @@ services:
       PANDA_VERIFY_HOST: "off"
       PANDA_BEHIND_REAL_LB: "1"
       PANDA_SERVER_CONF_PORT: ${PANDA_SERVER_CONF_PORT:-80}
-      PANDA_SERVER_CONF_MIN_WORKERS: ${PANDA_SERVER_CONF_MIN_WORKERS:-1}
       PANDA_SERVER_CONF_MAX_WORKERS: ${PANDA_SERVER_CONF_MAX_WORKERS:-16}
+      PANDA_SERVER_CONF_MIN_WORKERS: ${PANDA_SERVER_CONF_MIN_WORKERS:-1}
       PANDA_SERVER_CONF_MAX_CONNECTIONS: ${PANDA_SERVER_CONF_MAX_CONNECTIONS:-200}
-      PANDA_SERVER_CONF_THREADS_PER_CHILD: ${PANDA_SERVER_CONF_THREADS_PER_CHILD:-1}
+      # Event-MPM threads per child: how many concurrent connections each
+      # httpd child serves. Keep >1 so slow requests don't pin whole
+      # scoreboard slots and starve the server (AH03490).
+      PANDA_SERVER_CONF_THREADS_PER_CHILD: ${PANDA_SERVER_CONF_THREADS_PER_CHILD:-4}
       PANDA_SERVER_CONF_MAX_BACKLOG: ${PANDA_SERVER_CONF_MAX_BACKLOG:-511}
       PANDA_SERVER_CONF_SERVERNAME: ${PANDA_SERVER_CONF_SERVERNAME:-localhost}
-      PANDA_SERVER_CONF_NUM_WSGI: ${PANDA_SERVER_CONF_NUM_WSGI:-2}
-      PANDA_SERVER_CONF_NUM_WSGI_THREAD: ${PANDA_SERVER_CONF_NUM_WSGI_THREAD:-4}
+      PANDA_SERVER_CONF_NUM_WSGI: ${PANDA_SERVER_CONF_NUM_WSGI:-4}
+      PANDA_SERVER_CONF_NUM_WSGI_THREAD: ${PANDA_SERVER_CONF_NUM_WSGI_THREAD:-8}
+      # mod_wsgi queue/connect timeouts (see WSGIDaemonProcess in
+      # panda_server-httpd.conf). Requests that cannot get a daemon thread
+      # queue in the daemon and fail with 503 (WSGI0084) once queue-timeout
+      # expires; connect-timeout bounds the wait for the daemon process to
+      # accept the connection.
+      PANDA_SERVER_CONF_WSGI_QUEUE_TIMEOUT: ${PANDA_SERVER_CONF_WSGI_QUEUE_TIMEOUT:-30}
+      PANDA_SERVER_CONF_WSGI_CONNECT_TIMEOUT: ${PANDA_SERVER_CONF_WSGI_CONNECT_TIMEOUT:-5}
       # Proxy (optional)
       http_proxy: ${HTTP_PROXY:-}
       https_proxy: ${HTTPS_PROXY:-}
       # JEDI specific
       PANDA_RUCIO_ACCOUNT: ${PANDA_RUCIO_ACCOUNT:-root}
+      # Required for LiveConfigParser ${PANDA_HOME} expansion in panda_jedi.cfg
+      PANDA_HOME: /opt/panda
+      # Queues to render into the CRIC dumps (see render-cric.py). Keep in sync
+      # with the init service so every schedconfig queue is a full CRIC site.
+      PANDA_QUEUES: ${PANDA_QUEUES:-PANDA_COMPOSE_LOCAL}
+      # Extra DDM endpoints to attach to the compose site in the rendered CRIC
+      # dumps (JSON object keyed by endpoint name, see render-cric.py). Used by
+      # consumers whose data lands on a dedicated RSE (e.g. a data agent
+      # uploading to DAQ_DISK_3) so job brokerage classifies those replicas as
+      # local. Empty keeps the shipped dumps unchanged.
+      PANDA_CRIC_EXTRA_ENDPOINTS: ${PANDA_CRIC_EXTRA_ENDPOINTS:-}
+      # JEDI's DDM client (rucio-clients) needs a client config to reach Rucio;
+      # without it, task refine fails with rucio ConfigNotFound on listDatasets.
+      RUCIO_HOME: /opt/rucio
+      RUCIO_CONFIG: /opt/rucio/etc/rucio.cfg
     volumes:
       - ./config/panda/panda_common.cfg:/etc/panda/panda_common.cfg:ro
       - ./config/panda/panda_server.cfg:/etc/panda/panda_server.cfg:ro
       - ./config/panda/panda_jedi.cfg:/etc/panda/panda_jedi.cfg:ro
-      - ./config/panda/cric:/etc/panda/cric:ro
+      # Mounted as templates; render-cric.py expands them per PANDA_QUEUES into
+      # the writable /etc/panda/cric that CRIC_URL_* points at.
+      - ./config/panda/cric:/etc/panda/cric-templates:ro
+      - ./scripts/render-cric.py:/opt/panda/render-cric.py:ro
       - ./config/panda/sandbox:/opt/panda/sandbox:ro
       - ./config/jedi/sandbox:/opt/panda/sandbox-jedi:ro
+      - ./config/rucio/rucio-ci.cfg:/opt/rucio/etc/rucio.cfg:ro
       - panda-server-logs:/var/log/panda
       - panda-cache:/var/cache/pandaserver
     ports:
@@ -160,25 +222,6 @@ services:
       timeout: 10s
       retries: 15
       start_period: 60s
-
-  # ────────────────────────────────────────────────────────────────
-  # MariaDB — Harvester database
-  # ────────────────────────────────────────────────────────────────
-  mariadb:
-    image: mariadb:10.11
-    restart: unless-stopped
-    environment:
-      MARIADB_USER: ${HARVESTER_DB_USER:-harvester}
-      MARIADB_PASSWORD: ${HARVESTER_DB_PASSWORD:-harvester_secret}
-      MARIADB_DATABASE: ${HARVESTER_DB_NAME:-harvester_db}
-      MARIADB_ROOT_PASSWORD: ${HARVESTER_DB_PASSWORD:-harvester_secret}
-    volumes:
-      - harvester-db-data:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -u${HARVESTER_DB_USER:-harvester} -p${HARVESTER_DB_PASSWORD:-harvester_secret} --silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
 
   # ────────────────────────────────────────────────────────────────
   # Init — one-shot service that registers PANDA_COMPOSE_LOCAL in
@@ -203,6 +246,8 @@ services:
       PGDATABASE: ${PANDA_DB_NAME:-panda_db}
       PANDA_DB_USER: panda
       PANDA_DB_PASSWORD: ${PANDA_DB_PASSWORD:-panda_secret}
+      PANDA_QUEUES: ${PANDA_QUEUES:-PANDA_COMPOSE_LOCAL}
+      PANDA_TASK_LABEL: ${PANDA_TASK_LABEL:-test}
 
   # ────────────────────────────────────────────────────────────────
   # Harvester — resource-facing pilot submission service.
@@ -217,56 +262,144 @@ services:
       - /bin/bash
       - -c
       - |
-        source /opt/harvester/bin/activate
-        pip install -q 'docker==7.1.0'
-        mkdir -p /var/log/harvester /var/run/panda /harvester/workers
-        python -u $$SITE_PACKAGES_PATH/pandaharvester/harvesterbody/master.py --foreground &
-        echo $$! > /var/run/panda/panda_harvester.pid
-        wait
+        dnf install -y python3.11 python3.11-libs python3.11-devel sqlite-devel
+        cp /usr/lib64/python3.11/lib-dynload/_sqlite3.cpython-311-x86_64-linux-gnu.so /usr/local/lib/python3.11/lib-dynload/
+        python3.11 -m pip install -q 'docker==7.1.0' 'rucio-clients' 'apsw'
+        mkdir -p /var/log/harvester /var/run/panda /harvester/workers /var/lib/panda
+        # Render panda_queues.cfg from the template + PANDA_QUEUES list so the
+        # harvester manages exactly the queues registered in schedconfig.
+        python3.11 /harvester/render-panda-queues.py
+        # exec preserves this shell's PID, so record it for the healthcheck
+        # (PYTHONPATH is already supplied via the environment: block below).
+        echo $$$$ > /var/run/panda/panda_harvester.pid
+        exec /usr/local/bin/python3.11 -u -m pandaharvester.harvesterbody.master --foreground
     depends_on:
       panda-server:
         condition: service_healthy
-      mariadb:
+      rucio:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "kill -0 $$(cat /var/run/panda/panda_harvester.pid 2>/dev/null) 2>/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 30
-      start_period: 30s
+      start_period: 120s
     environment:
       VIRTUAL_ENV: /opt/harvester
       SITE_PACKAGES_PATH: /opt/harvester/lib/python3.11/site-packages
-      PYTHONPATH: /harvester/plugins:/opt/harvester/lib/python3.11/site-packages/pandacommon
+      PYTHONPATH: "/opt/harvester/lib/python3.11/site-packages:/harvester/plugins:/opt/harvester/lib/python3.11/site-packages/pandacommon:/usr/local/lib/python3.11/site-packages"
       PANDA_URL: ${PANDA_URL:-http://panda-server:80/server/panda}
       PANDA_URL_SSL: ${PANDA_URL_SSL:-http://panda-server:80/server/panda}
       PANDA_AUTH: "None"
       PANDA_VERIFY_HOST: "off"
-      HARVESTER_DB_USER: ${HARVESTER_DB_USER:-harvester}
-      HARVESTER_DB_PASSWORD: ${HARVESTER_DB_PASSWORD:-harvester_secret}
-      HARVESTER_DB_NAME: ${HARVESTER_DB_NAME:-harvester_db}
-      HARVESTER_DB_HOST: mariadb
       HARVESTER_EXPERIMENT: ${HARVESTER_EXPERIMENT:-wlcg}
+      PANDA_QUEUES: ${PANDA_QUEUES:-PANDA_COMPOSE_LOCAL}
+      RUCIO_HOME: /opt/rucio
+      RUCIO_CONFIG: /opt/rucio/etc/rucio.cfg
       http_proxy: ${HTTP_PROXY:-}
       https_proxy: ${HTTPS_PROXY:-}
     volumes:
       - ./config/harvester/panda_harvester.cfg:/etc/panda/panda_harvester.cfg:ro
       - ./config/harvester/panda_common.cfg:/etc/panda/panda_common.cfg:ro
-      - ./config/harvester/panda_queues.cfg:/etc/harvester/panda_queues.cfg:ro
+      - ./config/harvester/panda_queues.template.json:/etc/panda/panda_queues.template.json:ro
+      - ./scripts/render-panda-queues.py:/harvester/render-panda-queues.py:ro
       - ./scripts/subprocess_submitter.py:/harvester/plugins/subprocess_submitter.py:ro
       - ./scripts/subprocess_monitor.py:/harvester/plugins/subprocess_monitor.py:ro
       - ./config/harvester/plugins/docker_submitter.py:/harvester/plugins/docker_submitter.py:ro
       - ./config/harvester/plugins/docker_monitor.py:/harvester/plugins/docker_monitor.py:ro
+      - ./config/harvester/plugins/rucio_stager.py:/harvester/plugins/rucio_stager.py:ro
       - ./scripts/panda-worker.sh:/harvester/panda-worker.sh:ro
+      - ./config/rucio/rucio-ci.cfg:/opt/rucio/etc/rucio.cfg:ro
+      - rucio-rse-data:/tmp/rucio_rse
+      # Must be a host bind, not a named volume. DockerSubmitter asks the
+      # host daemon to bind-mount <outputBaseDir>/worker-N into each worker,
+      # and the daemon resolves that path on the HOST. With a named volume
+      # the worker writes to the host path while harvester reads the volume,
+      # so the stager sees an empty directory and every job fails to stage.
+      - /tmp/harvester_output:/tmp/harvester_output
       - /var/run/docker.sock:/var/run/docker.sock
       - harvester-logs:/var/log/harvester
       - harvester-workdir:/harvester
+
+  # ────────────────────────────────────────────────────────────────
+  # Rucio — data management. Provides the MOCK-POSIX RSE that the
+  # Harvester RucioStager plugin uploads job output to.
+  #
+  # Runs HTTP-only (RUCIO_ENABLE_SSL=False), so no CA or host
+  # certificates are needed. scripts/bootstrap-rucio.sh creates the
+  # RSE, its posix protocol, the scopes and the account quota once the
+  # server is healthy — rucio-init only creates the schema and the
+  # 'root' account.
+  # ────────────────────────────────────────────────────────────────
+  ruciodb:
+    image: docker.io/postgres:14
+    environment:
+      POSTGRES_USER: ${RUCIO_DB_USER:-rucio}
+      POSTGRES_DB: ${RUCIO_DB_NAME:-rucio}
+      POSTGRES_PASSWORD: ${RUCIO_DB_PASSWORD:-secret}
+    command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${RUCIO_DB_USER:-rucio} -d ${RUCIO_DB_NAME:-rucio} || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  rucio-init:
+    image: docker.io/rucio/rucio-init:${RUCIO_TAG:-latest}
+    depends_on:
+      ruciodb:
+        condition: service_healthy
+    environment:
+      # The image ships psycopg3, not psycopg2, so the driver must be
+      # named explicitly or SQLAlchemy fails with ModuleNotFoundError.
+      RUCIO_CFG_DATABASE_DEFAULT: postgresql+psycopg://${RUCIO_DB_USER:-rucio}:${RUCIO_DB_PASSWORD:-secret}@ruciodb/${RUCIO_DB_NAME:-rucio}
+      RUCIO_CFG_BOOTSTRAP_USERPASS_IDENTITY: ${RUCIO_USERNAME:-ddmlab}
+      RUCIO_CFG_BOOTSTRAP_USERPASS_PWD: ${RUCIO_PASSWORD:-secret}
+    # The upstream entrypoint runs `alembic init`, which aborts once the
+    # migrate_repo directory exists. That makes a second run fail and, via
+    # service_completed_successfully, block every warm `docker compose up`.
+    # Skip when the schema is already present so re-ups are no-ops.
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        if python3 -c "
+        import sys, sqlalchemy
+        url = '$${RUCIO_CFG_DATABASE_DEFAULT}'
+        insp = sqlalchemy.inspect(sqlalchemy.create_engine(url))
+        sys.exit(0 if insp.has_table('accounts') else 1)
+        " 2>/dev/null; then
+          echo "Rucio schema already present; skipping init."
+          exit 0
+        fi
+        exec /docker-entrypoint.sh
+
+  rucio:
+    image: docker.io/rucio/rucio-server:${RUCIO_TAG:-latest}
+    depends_on:
+      rucio-init:
+        condition: service_completed_successfully
+    environment:
+      RUCIO_ENABLE_SSL: "False"
+      RUCIO_CFG_DATABASE_DEFAULT: postgresql+psycopg://${RUCIO_DB_USER:-rucio}:${RUCIO_DB_PASSWORD:-secret}@ruciodb/${RUCIO_DB_NAME:-rucio}
+      # 'ping' is not in the default endpoint list, and the healthcheck
+      # below uses it.
+      RUCIO_CFG_API_ENDPOINTS: accounts,dids,rses,scopes,replicas,auth,config,credentials,identities,meta_conventions,rules,subscriptions,ping
+    volumes:
+      - rucio-rse-data:/tmp/rucio_rse
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
 
 volumes:
   panda-db-data:
   panda-server-logs:
   panda-cache:
   activemq-data:
-  harvester-db-data:
   harvester-logs:
   harvester-workdir:
+  rucio-rse-data:

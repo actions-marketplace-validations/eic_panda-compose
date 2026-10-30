@@ -15,10 +15,10 @@ This repository mirrors the component set of
 | `postgres` | `ghcr.io/pandawms/panda-database:latest` | PanDA + JEDI database (postgres with pre-installed schema) |
 | `activemq` | `ghcr.io/pandawms/panda-activemq:latest` | Message broker (STOMP/OpenWire) |
 | `panda-server` | `ghcr.io/pandawms/panda-server:latest` | PanDA REST API + Apache httpd |
-| `mariadb` | `bitnami/mariadb:latest` | Harvester database |
 | `harvester` | `ghcr.io/hsf/harvester:latest` | Resource-facing pilot submission service |
+| `rucio` | `rucio/rucio-server:latest` | Rucio server (HTTP), with `ruciodb` + `rucio-init` |
 
-Service startup order: `postgres` + `activemq` + `mariadb` → `panda-server` → `harvester`
+Service startup order: `postgres` + `activemq` + `ruciodb` → `panda-server` + `rucio` → `harvester`
 
 ## Quick start
 
@@ -57,7 +57,6 @@ Copy `.env.example` to `.env` and adjust the values. The most important variable
 | `PANDA_DB_PASSWORD` | `panda_secret` | PostgreSQL password for PanDA |
 | `PANDA_ACTIVEMQ_PASSWD_panda` | `panda_mq_secret` | ActiveMQ password for PanDA |
 | `PANDA_AUTH` | `None` | Authentication type (`None` = no-auth dev mode, `oidc` for token auth) |
-| `HARVESTER_DB_PASSWORD` | `harvester_secret` | MariaDB password for Harvester |
 
 ### Config files
 
@@ -69,7 +68,7 @@ Static configuration is mounted read-only into the containers:
 | `config/panda/panda_server.cfg` | `/etc/panda/panda_server.cfg` | PanDA server |
 | `config/panda/panda_jedi.cfg` | `/etc/panda/panda_jedi.cfg` | JEDI daemon |
 | `config/harvester/panda_harvester.cfg` | `/etc/harvester/panda_harvester.cfg` | Harvester main config |
-| `config/harvester/panda_queues.cfg` | `/etc/harvester/panda_queues.cfg` | Compute queue definitions |
+| `config/harvester/panda_queues.template.json` | `/etc/panda/panda_queues.template.json` | Queue template; concrete queues rendered from `PANDA_QUEUES` |
 
 The default queue `PANDA_COMPOSE_LOCAL` uses Harvester's `DockerSubmitter` — jobs run
 as Docker containers on the host Docker daemon. The default container image is
@@ -176,6 +175,37 @@ python3 scripts/pandajob-kill $JOB_ID
 ```
 
 Exits 0 even if the job is already in a terminal state.
+
+## Submitting and managing JEDI tasks
+
+The wrapper scripts exercise the direct-job path, which bypasses JEDI. To run
+work through the JEDI *task* pipeline (as `prun` does), submit a task with
+`panda-client` and set three flags that the dev stack requires:
+
+```bash
+prun --site PANDA_COMPOSE_LOCAL --noBuild \
+     --exec "./payload.sh" \
+     --outDS user.<nickname>.<name>.<tag> \
+     --outputs myout.txt \
+     --nJobs 1 \
+     --vo epic \
+     --prodSourceLabel test \
+     --workingGroup EIC
+```
+
+| Flag | Why it is required |
+|---|---|
+| `--vo epic` | The stack's JEDI config is hardcoded to the `epic` VO |
+| `--prodSourceLabel test` | `setup-queue.sh` seeds the work queue for `test` tasks only; the `user` default fails refinement with `workqueue is undefined` |
+| `--workingGroup EIC` | Sets the task `cloud`, which skips TaskBrokerage. Without it the task enters `assigning` and stays there: the broker serves `atlas:managed` only, so nothing completes the assignment |
+
+The payload runs through the same containerized worker as direct jobs. The
+task completes with `done` once JEDI's post-processing closes the output
+datasets:
+
+```
+waiting → defined → ready → running → done
+```
 
 ## CI
 

@@ -20,7 +20,8 @@ graph TD
     subgraph compose["Docker Compose network"]
         postgres[(postgres\nPanDA schema)]
         activemq[activemq\nSTOMP / OpenWire]
-        mariadb[(mariadb\nHarvester DB)]
+        ruciodb[(ruciodb\nRucio schema)]
+        rucio[rucio\nRucio server]
         init[/init\none-shot/]
         server[panda-server\nREST API / httpd]
         jedi[panda-jedi\nworkload manager]
@@ -34,9 +35,11 @@ graph TD
     init     -->|completed| jedi
     server   -->|healthy| jedi
     server   -->|healthy| harvester
-    mariadb  -->|healthy| harvester
+    ruciodb  -->|healthy| rucio
+    rucio    -->|healthy| harvester
 
     harvester <-->|REST API| server
+    harvester -->|upload output| rucio
     client    -->|"http://localhost:25080"| server
 ```
 
@@ -47,11 +50,12 @@ graph LR
     subgraph p1["Phase 1 — infrastructure"]
         postgres[(postgres)]
         activemq[activemq]
-        mariadb[(mariadb)]
+        ruciodb[(ruciodb)]
     end
     subgraph p2["Phase 2 — server & init"]
         server[panda-server]
         init[/init/]
+        rucio[rucio]
     end
     subgraph p3["Phase 3 — workers"]
         jedi[panda-jedi]
@@ -65,7 +69,8 @@ graph LR
     init      -->|"completed ✓"| jedi
     server    -->|healthy| jedi
     server    -->|healthy| harvester
-    mariadb   -->|healthy| harvester
+    ruciodb   -->|healthy| rucio
+    rucio     -->|healthy| harvester
 ```
 
 ## Component descriptions
@@ -110,19 +115,27 @@ Uses `ghcr.io/pandawms/panda-jedi:latest`. JEDI runs several daemons:
 
 - **JediMaster** — process supervisor
 - **JobGenerator** — activates `defined` jobs → `activated`
-- **TaskBroker** — assigns tasks to sites (may crash on startup due to an argument-order
-  bug in `GenJobBroker.__init__`; non-fatal for direct job submission)
+- **TaskBroker** — assigns unclouded tasks to sites; instantiated only for
+  `atlas:managed` by the config, so `epic` tasks must carry a cloud
+  (`--workingGroup`) to skip brokerage and run
 - **WatchDog**, **PostProcessor**, etc.
 
 JEDI depends on the `init` service completing successfully to ensure the
 `PANDA_COMPOSE_LOCAL` queue is registered and the `pandadb_version` JEDI row exists
 before it starts reading schedconfig.
 
-### mariadb — Harvester database
+### rucio — data management
 
-Uses `mariadb:10.11` (standard LTS image). Harvester stores its internal state
-(worker records, job mappings, statistics) in MariaDB. The schema is created
-automatically by Harvester on first startup via its `make_tables` migration.
+`ruciodb` (postgres:14) backs the Rucio schema, `rucio-init` creates it along
+with the `root` account, and `rucio` serves the REST API over plain HTTP
+(`RUCIO_ENABLE_SSL=False`, so no certificates are involved).
+
+`rucio-init` does not create an RSE, so `scripts/bootstrap-rucio.sh` adds the
+`MOCK-POSIX` RSE, its posix protocol, the scopes and the account quota. The
+Harvester `RucioStager` plugin uploads each job's output there.
+
+Harvester itself keeps its internal state (worker records, job mappings,
+statistics) in a local sqlite file at `/var/lib/panda/harvester.db`.
 
 ### init — queue registration (one-shot)
 
@@ -132,9 +145,43 @@ The `init` service runs `scripts/setup-queue.sh` once after `postgres` and
 1. Inserts the `PANDA_COMPOSE_LOCAL` site into `schedconfig` and `cloudconfig`
 2. Inserts a JEDI version row into `pandadb_version` (required by JEDI startup)
 3. Creates the `atlas_panda` schema with 261 VIEWs over `doma_panda` tables
+4. Seeds `resource_types` (`SCORE`), and a `jedi_work_queue` + `global_shares`
+   row for the `epic` VO / `PANDA_TASK_LABEL` — required for the JEDI task path
+   (see below); direct job submission does not need them
 
 `panda-jedi` has `depends_on: init: service_completed_successfully`, so it will not
 start until the init container exits 0.
+
+### pg_cron maintenance jobs
+
+JEDI relies on aggregation tables (chiefly `doma_panda.JEDI_AUX_Status_MinTaskID`,
+plus the jobsactive/jobsdef stats) that every JEDI stage JOINs against to find
+work. The `panda-database` image is *meant* to schedule the procedures that
+maintain them (`panda_db_init.sh` → `post_step_cron.sql`), but that init aborts
+partway through in this stack — `setup-queue.sh` finishes the schema afterwards,
+and the cron step is never reached, so `cron.job` is left empty. With nothing
+refreshing `JEDI_AUX_Status_MinTaskID`, every JEDI scan that JOINs it matches
+nothing, tasks stay `defined`, and the task→job pipeline stalls with no error
+logged.
+
+So `init` schedules the jobs itself via `setup-queue.sh`, which applies
+`setup-cron.sql` against the `postgres` database (where the pg_cron extension
+and `cron.job` live). Each job uses `cron.schedule_in_database(...)` to run in
+`panda_db` as the `panda` role, whose `search_path` (`doma_panda,public`)
+resolves the unqualified table names the aggregation procedures use. Only the
+per-minute aggregations the pipeline needs, plus partman/history housekeeping,
+are scheduled; the upstream hourly `mv_worker_node_*` refreshes and daily
+`update_worker_node_map()`/metrics jobs are omitted (the materialized views ship
+`WITH NO DATA` so `REFRESH ... CONCURRENTLY` errors, and `update_worker_node_map()`
+was dropped in schema 0.0.30).
+
+The jobs also need a working connection path. pg_cron passes the stored
+`nodename` to libpq at run time; `cron.host=127.0.0.1` (set in
+`docker-compose.yml`) populates it at schedule time, selecting loopback TCP —
+the server listens on it (`listen_addresses='*'`) and `pg_hba` trusts it
+(`host all <user> localhost trust`). As belt-and-braces, `setup-queue.sh` also
+rewrites the stored `nodename` to `127.0.0.1` for any managed job afterwards.
+Both are idempotent.
 
 ### harvester — job executor
 
